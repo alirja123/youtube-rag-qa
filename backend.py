@@ -7,10 +7,12 @@ from functools import lru_cache
 from pathlib import Path
 
 import requests
+from pydantic import BaseModel, Field
 
 from langchain_community.vectorstores import Chroma
 from langchain_core.documents import Document
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.tools import tool
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_nvidia_ai_endpoints import ChatNVIDIA
 from langchain_text_splitters import RecursiveCharacterTextSplitter
@@ -241,28 +243,56 @@ def summarize_video(youtube_url: str, api_key: str, model_name=DEFAULT_MODEL,
     return llm.invoke(summary_prompt).content
 
 
+def _get_vectordb(video_id: str, transcript_text: str | None = None) -> Chroma:
+    """Load the cached Chroma store for this transcript, or build it once."""
+    db_dir = VECTOR_DB_DIR / _cache_key(video_id, transcript_text)
+    if db_dir.exists() and any(db_dir.iterdir()):
+        return Chroma(persist_directory=str(db_dir), embedding_function=get_embeddings())
+    docs = load_captions(video_id, transcript_text)  # fetch before creating the dir
+    splitter = RecursiveCharacterTextSplitter(chunk_size=700, chunk_overlap=100)
+    split_docs = splitter.split_documents(docs)
+    db_dir.mkdir(parents=True, exist_ok=True)
+    return Chroma.from_documents(split_docs, embedding=get_embeddings(), persist_directory=str(db_dir))
+
+
+def _all_chunks(vectordb: Chroma) -> list[Document]:
+    """Every stored chunk, in video order (used by tools and key moments)."""
+    data = vectordb.get(include=["documents", "metadatas"])
+    docs = [Document(page_content=t, metadata=m or {}) for t, m in zip(data["documents"], data["metadatas"])]
+    return sorted(docs, key=lambda d: d.metadata.get("start_seconds", 0))
+
+
+def format_ts(seconds) -> str:
+    seconds = int(seconds)
+    h, rem = divmod(seconds, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+def _format_chunks(docs: list[Document]) -> str:
+    lines = []
+    for d in docs:
+        start = d.metadata.get("start_seconds")
+        prefix = f"[{format_ts(start)}] " if start is not None else ""
+        lines.append(prefix + d.page_content)
+    return "\n".join(lines) or "(no matching passages)"
+
+
+SYSTEM_PROMPT = (
+    "You are an expert teacher helping a student understand a video. Answer only from the "
+    "transcript passages provided. If they don't contain the answer, say so."
+)
+
+
 def run_rag(youtube_url: str, query: str, api_key: str, chat_history: list = None,
             model_name=DEFAULT_MODEL, streaming=False,
             transcript_text: str | None = None):
+    """Standard RAG: always retrieve the top 8 chunks, then answer in one LLM call."""
     video_id = extract_video_id(youtube_url)
-    db_dir = VECTOR_DB_DIR / _cache_key(video_id, transcript_text)
+    vectordb = _get_vectordb(video_id, transcript_text)
+    retrieved_docs = vectordb.as_retriever(search_kwargs={"k": 8}).invoke(query)
 
-    if db_dir.exists() and any(db_dir.iterdir()):
-        vectordb = Chroma(persist_directory=str(db_dir), embedding_function=get_embeddings())
-    else:
-        docs = load_captions(video_id, transcript_text)  # fetch before creating the dir
-        splitter = RecursiveCharacterTextSplitter(chunk_size=700, chunk_overlap=100)
-        split_docs = splitter.split_documents(docs)
-        db_dir.mkdir(parents=True, exist_ok=True)
-        vectordb = Chroma.from_documents(split_docs, embedding=get_embeddings(), persist_directory=str(db_dir))
-
-    retriever = vectordb.as_retriever(search_kwargs={"k": 8})
-    retrieved_docs = retriever.invoke(query)
-    context = "\n".join(d.page_content for d in retrieved_docs)
-
-    messages = [
-        SystemMessage(content=f"You are an expert teacher helping a student understand a video. Use the provided context to answer questions. Context:\n{context}")
-    ]
+    messages = [SystemMessage(content=f"{SYSTEM_PROMPT}\n\nTranscript passages:\n{_format_chunks(retrieved_docs)}")]
     for msg in chat_history or []:
         cls = HumanMessage if msg["role"] == "user" else AIMessage
         messages.append(cls(content=msg["content"]))
@@ -272,3 +302,165 @@ def run_rag(youtube_url: str, query: str, api_key: str, chat_history: list = Non
     if streaming:
         return llm.stream(messages), retrieved_docs
     return llm.invoke(messages).content, retrieved_docs
+
+
+# ---------------------------------------------------------------- structured output
+
+def structured_invoke(api_key: str, model_name: str, schema: type[BaseModel], prompt: str) -> BaseModel:
+    """Get a validated `schema` instance from the LLM.
+
+    1. Guided decoding (`with_structured_output`, sent as `guided_json`): the server constrains
+       tokens to the JSON schema. Some NVIDIA backends intermittently reject that field (400).
+    2. Fallback: function calling. The schema is offered as the only tool and the model is
+       forced to call it; its arguments are then validated by Pydantic.
+    """
+    llm = get_llm(api_key, model_name)
+    try:
+        result = llm.with_structured_output(schema).invoke(prompt)
+        if result is not None:
+            return result if isinstance(result, schema) else schema.model_validate(result)
+    except Exception as e:
+        if "[401]" in str(e) or "[403]" in str(e):
+            raise  # bad key: no point retrying another way
+    reply = llm.bind_tools([schema], tool_choice=schema.__name__).invoke(prompt)
+    if not reply.tool_calls:
+        raise ValueError("The model returned no structured result. Try again or pick another model.")
+    return schema.model_validate(reply.tool_calls[0]["args"])
+
+
+class KeyMoment(BaseModel):
+    start_seconds: int = Field(description="Start time of the moment, in seconds, copied from a [m:ss] marker in the transcript")
+    title: str = Field(description="A short title for the moment, at most 8 words")
+    summary: str = Field(description="One sentence on what happens or is said")
+
+
+class KeyMoments(BaseModel):
+    moments: list[KeyMoment] = Field(description="3 to 8 key moments in chronological order")
+
+
+def extract_key_moments(youtube_url: str, api_key: str, model_name=DEFAULT_MODEL,
+                        transcript_text: str | None = None, max_chars: int = 14000) -> list[KeyMoment]:
+    """Ask the LLM for a schema-validated list of chapters (Pydantic structured output).
+    Timestamps are then checked against the real transcript, so the model can't invent one."""
+    video_id = extract_video_id(youtube_url)
+    chunks = _all_chunks(_get_vectordb(video_id, transcript_text))
+    transcript = _format_chunks(chunks)[:max_chars]
+    vectordb = _get_vectordb(video_id, transcript_text)
+    result = structured_invoke(
+        api_key, model_name, KeyMoments,
+        "Split this video transcript into 3 to 8 key moments. Use only timestamps that appear "
+        f"in the [m:ss] markers.\n\nTranscript:\n{transcript}",
+    )
+    moments = result.moments
+
+    def locate(m: KeyMoment) -> int | None:
+        hit = vectordb.similarity_search(f"{m.title}. {m.summary}", k=1)
+        return hit[0].metadata.get("start_seconds") if hit else None
+
+    return ground_moments(moments, locate)
+
+
+MAX_MOMENTS = 8
+
+
+def ground_moments(moments: list[KeyMoment], locate) -> list[KeyMoment]:
+    """Structured output guarantees the JSON shape, not the facts: in testing the model
+    returned 17 moments (schema asked for 3-8) and put scenes minutes from where they occur.
+    So each moment's time is replaced by the start of the transcript chunk that best matches
+    its title + summary (`locate`), then duplicates are merged, order fixed and count capped."""
+    clean, seen = [], set()
+    for m in moments:
+        start = locate(m)
+        if start is None:  # untimestamped transcript: keep the model's ordering
+            clean.append(m)
+            continue
+        start = int(start)
+        if start in seen:
+            continue
+        seen.add(start)
+        clean.append(m.model_copy(update={"start_seconds": start}))
+    clean.sort(key=lambda m: m.start_seconds)
+    if len(clean) > MAX_MOMENTS:  # keep an even spread across the video
+        step = len(clean) / MAX_MOMENTS
+        clean = [clean[int(i * step)] for i in range(MAX_MOMENTS)]
+    return clean
+
+
+# ---------------------------------------------------------------- tool-calling agent
+
+MAX_AGENT_STEPS = 5
+
+
+def build_tools(vectordb: Chroma):
+    """Tools the agent can call. Closures over this video's vector store."""
+    chunks = _all_chunks(vectordb)
+
+    @tool
+    def search_transcript(query: str, k: int = 4) -> str:
+        """Semantic search over the video transcript. Returns up to k passages with [m:ss] timestamps.
+        Call it again with different wording if the first results don't answer the question."""
+        hits = vectordb.similarity_search(query, k=max(1, min(int(k), 8)))
+        return _format_chunks(hits)
+
+    @tool
+    def get_segment(start_seconds: int, end_seconds: int) -> str:
+        """Read the full transcript between two times (in seconds), e.g. to see what happens
+        right before or after a passage found by search_transcript. Max 3 minutes per call."""
+        start, end = int(start_seconds), int(end_seconds)
+        end = min(max(end, start), start + 180)
+        segment = [c for c in chunks if start <= c.metadata.get("start_seconds", -1) <= end]
+        return _format_chunks(segment)
+
+    return [search_transcript, get_segment], chunks
+
+
+def run_agent(youtube_url: str, query: str, api_key: str, chat_history: list = None,
+              model_name=DEFAULT_MODEL, transcript_text: str | None = None):
+    """Agentic RAG: the model decides which tools to call (and how often) before answering.
+    Returns (answer, steps, sources) where steps record every tool call for the UI."""
+    video_id = extract_video_id(youtube_url)
+    vectordb = _get_vectordb(video_id, transcript_text)
+    tools, chunks = build_tools(vectordb)
+    by_name = {t.name: t for t in tools}
+    base = get_llm(api_key, model_name)
+    # First round must call a tool: the eval caught the agent answering 2/9 questions from
+    # nothing (0 tool calls, invented answers) when tool use was only asked for in the prompt.
+    first_llm = base.bind_tools(tools, tool_choice="required")
+    llm = base.bind_tools(tools)
+
+    messages = [SystemMessage(content=(
+        f"{SYSTEM_PROMPT} You can't see the transcript directly: use the tools to find passages, "
+        "then answer and cite the [m:ss] timestamps you relied on."
+    ))]
+    for msg in chat_history or []:
+        cls = HumanMessage if msg["role"] == "user" else AIMessage
+        messages.append(cls(content=msg["content"]))
+    messages.append(HumanMessage(content=query))
+
+    steps, cited = [], {}
+    for step in range(MAX_AGENT_STEPS):
+        reply = (first_llm if step == 0 else llm).invoke(messages)
+        messages.append(reply)
+        if not reply.tool_calls:
+            return reply.content, steps, _sources_from(cited)
+        for call in reply.tool_calls:
+            fn = by_name.get(call["name"])
+            try:
+                output = fn.invoke(call["args"]) if fn else f"Unknown tool {call['name']}"
+            except Exception as e:  # bad arguments from the model: tell it, let it retry
+                output = f"Tool error: {e}"
+            steps.append({"tool": call["name"], "args": call["args"], "output": output})
+            for c in chunks:  # remember which chunks the agent actually saw
+                if c.metadata.get("start_seconds") is not None and f"[{format_ts(c.metadata['start_seconds'])}]" in output:
+                    cited[c.metadata["start_seconds"]] = c
+            messages.append(ToolMessage(content=output, tool_call_id=call["id"]))
+
+    # Out of steps: force a final answer without tools.
+    final = get_llm(api_key, model_name).invoke(
+        messages + [HumanMessage(content="Answer now using what the tools returned.")]
+    )
+    return final.content, steps, _sources_from(cited)
+
+
+def _sources_from(cited: dict) -> list[Document]:
+    return [cited[k] for k in sorted(cited)][:8]

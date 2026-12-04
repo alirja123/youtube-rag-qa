@@ -1,0 +1,15 @@
+{
+  "video_url": "https://www.youtube.com/watch?v=k2xkyNuKI90",
+  "note": "Hand-written from the video's transcript. gold_starts = start_seconds of the 30s transcript windows that contain the answer; empty = the answer is not in the video.",
+  "items": [
+    {"id": "doctorates", "question": "How many doctorates does Johnny have, and in what?", "reference": "Four separate doctorates in chemical sciences.", "gold_starts": [47]},
+    {"id": "go-public", "question": "Why does Johnny have to finish high school?", "reference": "Their dad said the team doesn't go public until Johnny finishes high school (he only has half a semester left).", "gold_starts": [17, 47, 142]},
+    {"id": "which-school", "question": "Which high school does Johnny end up attending?", "reference": "Midtown High, a normal out-of-the-way school in Queens.", "gold_starts": [172, 492]},
+    {"id": "reed-warning", "question": "What does Reed warn Johnny about once he is at school?", "reference": "Not to use his powers in front of the other kids, pointing to the bad press Spider-Man gets.", "gold_starts": [461]},
+    {"id": "show-business", "question": "What does Johnny's family compare the superhero world to?", "reference": "Show business: it runs in cycles, things cool down and one day they'll go back to a normal life.", "gold_starts": [110]},
+    {"id": "beach", "question": "Where do the friends invite Johnny to go on Friday after school?", "reference": "Rockaway Beach.", "gold_starts": [741]},
+    {"id": "goblin-rumor", "question": "What is the rumor about the green goblin?", "reference": "That the goblin who tore up the school was the father of a friend of theirs, since that friend's whole family disappeared right after.", "gold_starts": [801, 831]},
+    {"id": "bully", "question": "Who picks on Peter at school?", "reference": "Flash (Flash Thompson), with Kong.", "gold_starts": [202, 238]},
+    {"id": "unanswerable", "question": "What is Johnny's favorite food?", "reference": "Not stated in the video. A correct answer says the transcript doesn't say.", "gold_starts": []}
+  ]
+}

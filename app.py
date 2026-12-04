@@ -6,7 +6,10 @@ import streamlit as st
 from backend import (
     VECTOR_DB_DIR,
     TranscriptUnavailable,
+    extract_key_moments,
     extract_video_id,
+    format_ts,
+    run_agent,
     list_chat_models,
     run_rag,
     summarize_video,
@@ -86,6 +89,15 @@ model_name = st.sidebar.selectbox(
     index=0,
     help="Loaded live from NVIDIA's catalog, so retired models disappear automatically.",
 )
+answer_mode = st.sidebar.radio(
+    "Answer mode",
+    ["Standard RAG", "Agent (tool calling)"],
+    help=(
+        "Standard RAG retrieves the top 8 transcript chunks and answers in one call (fast, streamed). "
+        "Agent mode lets the model call search_transcript / get_segment tools as many times as it "
+        "needs before answering, and shows each call."
+    ),
+)
 show_sources = st.sidebar.checkbox("Show Sources", True)
 
 if st.sidebar.button("Clear History"):
@@ -142,83 +154,104 @@ with col1:
         )
 
 summarize_clicked = st.sidebar.button("Summarize Video")
+moments_clicked = st.sidebar.button("Key moments", help="Structured output: chapters as schema-validated JSON, each grounded to a real timestamp.")
+
+
+def ts_link(video_id: str, seconds) -> str:
+    return f"[{format_ts(seconds)}](https://www.youtube.com/watch?v={video_id}&t={int(seconds)}s)"
+
+
+def render_sources(sources, video_id: str) -> None:
+    with st.expander(f"Sources ({len(sources)})"):
+        for i, doc in enumerate(sources, 1):
+            start = doc.metadata.get("start_seconds")
+            stamp = f"**{ts_link(video_id, start)}**: " if start is not None else ""
+            st.markdown(f"{i}. {stamp}{doc.page_content[:300]}...")
+
+
+def render_steps(steps) -> None:
+    with st.expander(f"🛠 Tool calls ({len(steps)})"):
+        for i, s in enumerate(steps, 1):
+            args = ", ".join(f"{k}={v!r}" for k, v in s["args"].items())
+            n = s["output"].count("\n[") + (1 if s["output"].startswith("[") else 0)
+            st.markdown(f"{i}. `{s['tool']}({args})` → {n} passage(s)")
+
+
+def run_sidebar_action(label: str, spinner: str, fn) -> None:
+    """Shared flow for the Summarize / Key moments buttons."""
+    if not nvidia_api_key:
+        st.error("Please enter your Nvidia API Key in the sidebar.")
+        return
+    if not youtube_url:
+        st.warning("Please enter a YouTube URL first")
+        return
+    try:
+        with st.spinner(spinner):
+            content = fn()
+        content = content.strip() or f"_The model returned an empty {label.lower()}. Try again or pick a different model._"
+        with chat_container:
+            with st.chat_message("assistant"):
+                st.markdown(f"### {label}\n{content}")
+        st.session_state.messages.append({"role": "assistant", "content": f"### {label}\n{content}"})
+    except TranscriptUnavailable as e:
+        handle_transcript_error(e)
+    except Exception as e:
+        show_llm_error(e)
+
 
 with col2:
     st.subheader("Chat with Video")
-    
-    # Container for messages to keep them scrollable and ordered
     chat_container = st.container(height=500)
-    
     with chat_container:
-        # Display chat messages from history
         for message in st.session_state.messages:
             with st.chat_message(message["role"]):
                 st.markdown(message["content"])
 
-    # Handle Summarization Request
     if summarize_clicked:
-        if not nvidia_api_key:
-            st.error("Please enter your Nvidia API Key in the sidebar.")
-        elif youtube_url:
-            try:
-                with st.spinner("Summarizing video..."):
-                    summary = summarize_video(
-                        youtube_url,
-                        api_key=nvidia_api_key,
-                        model_name=model_name,
-                        transcript_text=st.session_state.transcript_text,
-                    )
-                if not summary.strip():
-                    summary = "_The model returned an empty summary. Try again or pick a different model._"
+        run_sidebar_action("Video Summary", "Summarizing video...", lambda: summarize_video(
+            youtube_url, api_key=nvidia_api_key, model_name=model_name,
+            transcript_text=st.session_state.transcript_text,
+        ))
 
-                # Add to UI
-                with chat_container:
-                    with st.chat_message("assistant"):
-                        st.markdown("### Video Summary")
-                        st.markdown(summary)
-                    
-                # Add to history
-                st.session_state.messages.append({"role": "assistant", "content": f"### Video Summary\n{summary}"})
-            except TranscriptUnavailable as e:
-                handle_transcript_error(e)
-            except Exception as e:
-                show_llm_error(e)
-        else:
-            st.warning("Please enter a YouTube URL first")
+    if moments_clicked:
+        def _moments_md() -> str:
+            moments = extract_key_moments(
+                youtube_url, api_key=nvidia_api_key, model_name=model_name,
+                transcript_text=st.session_state.transcript_text,
+            )
+            vid = extract_video_id(youtube_url)
+            return "\n".join(f"- **{ts_link(vid, m.start_seconds)}** {m.title}: {m.summary}" for m in moments)
+        run_sidebar_action("Key moments", "Extracting key moments...", _moments_md)
 
-    # Chat Input
     if query := st.chat_input("Ask a question about the video"):
         if not youtube_url:
             st.warning("Please enter a YouTube URL first")
         elif not nvidia_api_key:
             st.error("Please enter your Nvidia API Key in the sidebar.")
         else:
-            # 1. Display user message
             with chat_container:
                 with st.chat_message("user"):
                     st.markdown(query)
-            
-            # 2. Add user message to history
             st.session_state.messages.append({"role": "user", "content": query})
-
-            # 3. Get response from RAG
+            common = dict(
+                api_key=nvidia_api_key,
+                chat_history=st.session_state.messages[:-1],
+                model_name=model_name,
+                transcript_text=st.session_state.transcript_text,
+            )
+            video_id = extract_video_id(youtube_url)
             try:
                 with chat_container:
                     with st.chat_message("assistant"):
-                        # Use streaming for better responsiveness
-                        with st.spinner("Thinking..."):
-                            stream, sources = run_rag(
-                                youtube_url, 
-                                query, 
-                                api_key=nvidia_api_key, 
-                                chat_history=st.session_state.messages[:-1], 
-                                model_name=model_name,
-                                streaming=True,
-                                transcript_text=st.session_state.transcript_text,
-                            )
-                        
-                        # Stream the response
-                        response = st.write_stream(stream)
+                        if answer_mode.startswith("Agent"):
+                            with st.spinner("Agent is searching the transcript..."):
+                                response, steps, sources = run_agent(youtube_url, query, **common)
+                            st.markdown(response or "_The agent returned no answer. Try again._")
+                            render_steps(steps)
+                        else:
+                            with st.spinner("Thinking..."):
+                                stream, sources = run_rag(youtube_url, query, streaming=True, **common)
+                            response = st.write_stream(stream)
                         if not (response or "").strip():
                             response = (
                                 "_The model returned no answer. Reasoning models can spend "
@@ -226,26 +259,9 @@ with col2:
                                 "different model in the sidebar._"
                             )
                             st.markdown(response)
-                        
-                        # Show sources
-                        if show_sources:
-                            with st.expander("Sources"):
-                                for i, doc in enumerate(sources, 1):
-                                    start_time = doc.metadata.get("start_seconds")
-                                    video_id = extract_video_id(youtube_url)
-                                    
-                                    if start_time is not None:
-                                        mm, ss = divmod(int(start_time), 60)
-                                        hh, mm = divmod(mm, 60)
-                                        time_display = f"{hh:02}:{mm:02}:{ss:02}" if hh > 0 else f"{mm:02}:{ss:02}"
-                                        timestamp_link = f"https://www.youtube.com/watch?v={video_id}&t={int(start_time)}s"
-                                        st.markdown(f"{i}. **[{time_display}]({timestamp_link})**: {doc.page_content[:300]}...")
-                                    else:
-                                        st.markdown(f"{i}. {doc.page_content[:300]}...")
-                
-                # 4. Add assistant response to history
+                        if show_sources and sources:
+                            render_sources(sources, video_id)
                 st.session_state.messages.append({"role": "assistant", "content": response})
-                
             except TranscriptUnavailable as e:
                 st.session_state.messages.pop()  # drop the unanswered question
                 handle_transcript_error(e)

@@ -29,10 +29,15 @@ YouTube URL ──► transcript (youtube-transcript-api, optional proxy)
 2. **Index:** the transcript is chunked and embedded locally with `sentence-transformers/all-MiniLM-L6-v2`, then saved in a Chroma store keyed by video ID. A second question about the same video skips this step.
 3. **Retrieve and generate:** the 8 most similar chunks go into the system prompt along with the chat history. The selected NVIDIA-hosted model streams its answer back token by token.
 4. **Summarize:** a one-click summary of the first ~10k characters of the transcript.
+5. **Agent mode (tool calling):** instead of always taking the top 8 chunks, the model gets two tools: `search_transcript(query, k)` and `get_segment(start_seconds, end_seconds)`. It decides what to call, rephrases searches, reads around a hit, and stops when it has enough (capped at 5 rounds). Each call shows in the UI.
+6. **Key moments (structured output):** the model returns chapters as JSON validated against a Pydantic schema (`start_seconds`, `title`, `summary`). Valid JSON can still be wrong: in testing the model returned 17 moments where 3–8 were asked for, and put scenes minutes away from where they happen. So each moment's timestamp is replaced by the start of the transcript chunk that best matches its title and summary in the vector store, duplicates are merged, and the list is capped at 8.
 
 ## Features
 
 - Multi-turn chat about a video, with conversation memory
+- Two answer modes: one-shot RAG (streamed) or a tool-calling agent, with its tool calls visible
+- Key moments: schema-validated chapters, each grounded to a real timestamp
+- An eval harness comparing both modes on retrieval hit rate, correctness and groundedness (LLM judge)
 - Clickable timestamp citations that jump to the moment in the video
 - A paste-transcript fallback for when YouTube blocks automatic fetching, plus optional proxy support
 - Streaming responses
@@ -69,7 +74,8 @@ Paste your key into the sidebar. If you get a 401 or 403 error, run `python scri
 app.py          Streamlit UI: layout, chat state, streaming, sources, paste fallback
 backend.py      RAG pipeline: transcript fetch/parse, chunking, embeddings, Chroma, LLM calls
 scripts/        check_nvidia_key.py: shows which models your key can call
-tests/          pytest suite for URL parsing, transcript parsing and chunking
+evals/          dataset.json (hand-written Q&A), run_eval.py, results.md
+tests/          pytest suite: parsing, chunking, timestamp grounding, tools, agent loop (offline)
 requirements.txt
 .streamlit/     config + secrets template
 ```
@@ -80,6 +86,16 @@ requirements.txt
 pip install pytest
 pytest -q
 ```
+
+## Evals
+
+```bash
+NVIDIA_API_KEY=nvapi-... python evals/run_eval.py          # both modes
+```
+
+It runs 9 hand-written questions about one video (one deliberately unanswerable) through each mode. It measures whether the retrieved chunks include the window holding the answer, then asks an LLM judge, using structured output, whether each answer is correct and grounded. Latest numbers: [`evals/results.md`](evals/results.md).
+
+The eval has already caught a real bug. Agent mode first scored 7/9: on two questions it answered without calling any tool and made up an answer, because the prompt only *asked* it to use tools. Forcing a tool call on the first round (`tool_choice="required"`) brought it to 9/9. Both modes now score 9/9, including declining the unanswerable question. The set is small and the judge is lenient (it accepted "Queens" for "Midtown High"), so the next step is more questions across several videos and a stricter judge.
 
 ## Known limitations
 
