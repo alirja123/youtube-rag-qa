@@ -1,18 +1,49 @@
-import streamlit as st
+import os
 import shutil
-from backend import run_rag, extract_video_id, summarize_video, VECTOR_DB_DIR
+
+import streamlit as st
+
+from backend import (
+    VECTOR_DB_DIR,
+    TranscriptUnavailable,
+    extract_video_id,
+    list_chat_models,
+    run_rag,
+    summarize_video,
+)
+
+# Copy optional proxy credentials from Streamlit secrets into env vars, where the
+# backend looks for them (keeps backend.py free of Streamlit imports).
+for _name in ("WEBSHARE_PROXY_USERNAME", "WEBSHARE_PROXY_PASSWORD", "PROXY_URL"):
+    try:
+        if _name in st.secrets and not os.getenv(_name):
+            os.environ[_name] = str(st.secrets[_name])
+    except Exception:  # no secrets file configured
+        break
 
 
 st.set_page_config(page_title="YouTube Q&A", layout="wide")
 
 st.title("🎥 YouTube Video Q&A")
-st.caption("Ask questions from caption-enabled YouTube videos")
+st.caption("Ask questions about any caption-enabled YouTube video. Answers cite timestamped transcript chunks.")
 
 # Initialize session state for messages and current URL
 if "messages" not in st.session_state:
     st.session_state.messages = []
 if "current_url" not in st.session_state:
     st.session_state.current_url = ""
+if "transcript_text" not in st.session_state:
+    st.session_state.transcript_text = ""
+if "captions_blocked" not in st.session_state:
+    st.session_state.captions_blocked = False
+
+
+def handle_transcript_error(err: TranscriptUnavailable) -> None:
+    """Show why captions failed; if YouTube blocked us, open the paste box."""
+    if err.blocked:
+        st.session_state.captions_blocked = True
+        st.rerun()
+    st.warning(f"⚠️ {err}")
 
 # -------- Sidebar --------
 st.sidebar.header("Controls")
@@ -29,19 +60,18 @@ user_key = st.sidebar.text_input(
     help="Get a free key at build.nvidia.com. Leave blank to use the app's demo key, if one is configured.",
 )
 nvidia_api_key = user_key or _secret_key()
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _models() -> list[str]:
+    return list_chat_models()
+
+
 model_name = st.sidebar.selectbox(
     "Select Nvidia Model",
-    [
-        "meta/llama-3.1-8b-instruct", 
-        "meta/llama-3.1-70b-instruct", 
-        "meta/llama-3.1-405b-instruct",
-        "nvidia/llama-3.1-nemotron-ultra-253b-v1",
-        "deepseek-ai/deepseek-r1",
-        "deepseek-ai/deepseek-v3.1",
-        "minimaxai/minimax-m2",
-        "thudm/chatglm3-6b"
-    ],
-    index=0
+    _models(),
+    index=0,
+    help="Loaded live from NVIDIA's catalog, so retired models disappear automatically.",
 )
 show_sources = st.sidebar.checkbox("Show Sources", True)
 
@@ -68,10 +98,35 @@ with col1:
 
     if youtube_url != st.session_state.current_url:
         st.session_state.current_url = youtube_url
-        st.session_state.messages = [] # Reset chat for new video
+        st.session_state.messages = []  # Reset chat for new video
+        st.session_state.transcript_text = ""
+        st.session_state.captions_blocked = False
 
     if youtube_url:
         st.video(youtube_url)
+
+    if st.session_state.captions_blocked and not st.session_state.transcript_text.strip():
+        st.info(
+            "**YouTube blocked the automatic caption download from this server.** "
+            "Paste the transcript below and ask again. It takes about 10 seconds."
+        )
+
+    with st.expander(
+        "📋 Paste transcript manually",
+        expanded=st.session_state.captions_blocked,
+    ):
+        st.markdown(
+            "On YouTube: open the video, click **…more** under the description, then "
+            "**Show transcript**. Select all of the text in the panel, copy it, and paste "
+            "it here. Timestamps are kept, so source citations still link to the right moment."
+        )
+        st.text_area(
+            "Transcript",
+            key="transcript_text",
+            height=180,
+            placeholder="0:00\nWelcome back to the channel...\n0:04\nToday we're looking at...",
+            label_visibility="collapsed",
+        )
 
 summarize_clicked = st.sidebar.button("Summarize Video")
 
@@ -94,7 +149,12 @@ with col2:
         elif youtube_url:
             try:
                 with st.spinner("Summarizing video..."):
-                    summary = summarize_video(youtube_url, api_key=nvidia_api_key, model_name=model_name)
+                    summary = summarize_video(
+                        youtube_url,
+                        api_key=nvidia_api_key,
+                        model_name=model_name,
+                        transcript_text=st.session_state.transcript_text,
+                    )
                 
                 # Add to UI
                 with chat_container:
@@ -104,6 +164,8 @@ with col2:
                     
                 # Add to history
                 st.session_state.messages.append({"role": "assistant", "content": f"### Video Summary\n{summary}"})
+            except TranscriptUnavailable as e:
+                handle_transcript_error(e)
             except Exception as e:
                 st.error(f"Error: {str(e)}")
         else:
@@ -136,7 +198,8 @@ with col2:
                                 api_key=nvidia_api_key, 
                                 chat_history=st.session_state.messages[:-1], 
                                 model_name=model_name,
-                                streaming=True
+                                streaming=True,
+                                transcript_text=st.session_state.transcript_text,
                             )
                         
                         # Stream the response
@@ -161,6 +224,9 @@ with col2:
                 # 4. Add assistant response to history
                 st.session_state.messages.append({"role": "assistant", "content": response})
                 
-            except ValueError as e:
-                st.warning("⚠️ This video does not provide captions or an error occurred.")
-                st.error(str(e))
+            except TranscriptUnavailable as e:
+                st.session_state.messages.pop()  # drop the unanswered question
+                handle_transcript_error(e)
+            except Exception as e:
+                st.session_state.messages.pop()
+                st.error(f"Error: {e}")

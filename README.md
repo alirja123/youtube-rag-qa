@@ -4,16 +4,19 @@ Ask questions about any caption-enabled YouTube video and get answers grounded i
 
 **Live demo:** https://alirja-youtube-rag.streamlit.app
 
-Built with **LangChain**, **Chroma**, **sentence-transformers** and **Streamlit**, using LLMs served from **NVIDIA NIM** (Llama 3.1, DeepSeek, Nemotron and others).
+Built with **LangChain**, **Chroma**, **sentence-transformers** and **Streamlit**, using LLMs served from **NVIDIA NIM** (Nemotron, Mistral, Kimi, GLM, Gemma and others).
 
 ---
 
 ## How it works
 
 ```
-YouTube URL ──► transcript (youtube-transcript-api)
-                    │
-                    ▼
+YouTube URL ──► transcript (youtube-transcript-api, optional proxy)
+                │   └─ blocked? ──► user pastes transcript ──► timestamp parser
+                ▼
+     30-second windows with start_seconds metadata
+                │
+                ▼
         RecursiveCharacterTextSplitter (700 chars, 100 overlap)
                     │
                     ▼
@@ -22,7 +25,7 @@ YouTube URL ──► transcript (youtube-transcript-api)
    question ──► top-k=8 retrieval ──► system prompt + chat history ──► NVIDIA LLM (streamed)
 ```
 
-1. **Ingest:** the video ID is parsed from any URL format (watch, `youtu.be`, shorts, embed) and the transcript is fetched.
+1. **Ingest:** the video ID is parsed from any URL format (watch, `youtu.be`, shorts, embed) and the transcript is fetched. It is grouped into 30-second windows, and each window keeps its start time, which later becomes a clickable citation. If YouTube blocks the request, the app asks for a pasted transcript instead. The parser accepts YouTube's "Show transcript" panel, SRT/VTT files and `[mm:ss] text` lines, and keeps timestamps from all three.
 2. **Index:** the transcript is chunked and embedded locally with `sentence-transformers/all-MiniLM-L6-v2`, then saved in a Chroma store keyed by video ID. A second question about the same video skips this step.
 3. **Retrieve and generate:** the 8 most similar chunks go into the system prompt along with the chat history. The selected NVIDIA-hosted model streams its answer back token by token.
 4. **Summarize:** a one-click summary of the first ~10k characters of the transcript.
@@ -30,10 +33,12 @@ YouTube URL ──► transcript (youtube-transcript-api)
 ## Features
 
 - Multi-turn chat about a video, with conversation memory
+- Clickable timestamp citations that jump to the moment in the video
+- A paste-transcript fallback for when YouTube blocks automatic fetching, plus optional proxy support
 - Streaming responses
 - Source chunks shown under each answer
 - Per-video vector cache, plus a button to clear it
-- Choice of 8 NVIDIA NIM models from the sidebar
+- A model picker that loads NVIDIA's live catalog, so retired models drop off automatically
 
 ## Run locally
 
@@ -56,18 +61,27 @@ Paste your key into the sidebar. You can also copy `.streamlit/secrets.toml.exam
 1. Fork or push this repo to GitHub.
 2. At [share.streamlit.io](https://share.streamlit.io), create an app with main file `app.py` and Python 3.12.
 3. Optional: under **Settings → Secrets**, add `NVIDIA_API_KEY = "nvapi-..."` so visitors can use the app without their own key.
+4. Optional: add proxy credentials (see `.streamlit/secrets.toml.example`) so the hosted app can fetch captions automatically. YouTube blocks most cloud IPs. Without a proxy, users paste the transcript instead.
 
 ## Project structure
 
 ```
-app.py          Streamlit UI: layout, chat state, streaming, sources
-backend.py      RAG pipeline: caption loading, chunking, embeddings, Chroma, LLM calls
+app.py          Streamlit UI: layout, chat state, streaming, sources, paste fallback
+backend.py      RAG pipeline: transcript fetch/parse, chunking, embeddings, Chroma, LLM calls
+tests/          pytest suite for URL parsing, transcript parsing and chunking
 requirements.txt
 .streamlit/     config + secrets template
+```
+
+## Tests
+
+```bash
+pip install pytest
+pytest -q
 ```
 
 ## Known limitations
 
 - Only works on videos that have captions (manual or auto-generated).
-- YouTube sometimes blocks transcript requests from cloud-provider IPs, so the hosted demo can fail on videos that work locally.
+- YouTube blocks transcript requests from most cloud-provider IPs. On the hosted demo you'll usually need to paste the transcript, unless a proxy is configured.
 - The summary covers only the first ~10k characters of long transcripts.
