@@ -2,7 +2,7 @@
 
 Ask questions about any caption-enabled YouTube video and get answers grounded in its transcript, with clickable timestamped sources when the transcript provides them.
 
-**Live demo:** _coming soon (Streamlit Community Cloud)_
+**Live demo:** https://alirja-youtube-rag.streamlit.app
 
 Built with **LangChain**, **Chroma**, **sentence-transformers** and **Streamlit**, using LLMs served from **NVIDIA NIM** (Llama 3.1, DeepSeek, Nemotron and others).
 
