@@ -168,7 +168,9 @@ with col2:
                         model_name=model_name,
                         transcript_text=st.session_state.transcript_text,
                     )
-                
+                if not summary.strip():
+                    summary = "_The model returned an empty summary. Try again or pick a different model._"
+
                 # Add to UI
                 with chat_container:
                     with st.chat_message("assistant"):
@@ -217,6 +219,13 @@ with col2:
                         
                         # Stream the response
                         response = st.write_stream(stream)
+                        if not (response or "").strip():
+                            response = (
+                                "_The model returned no answer. Reasoning models can spend "
+                                "their whole token budget thinking. Try again, or pick a "
+                                "different model in the sidebar._"
+                            )
+                            st.markdown(response)
                         
                         # Show sources
                         if show_sources:

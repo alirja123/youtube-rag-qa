@@ -75,7 +75,20 @@ def list_chat_models() -> list[str]:
 def get_llm(api_key, model_name=DEFAULT_MODEL):
     if not api_key:
         raise ValueError("NVIDIA API Key is missing. Please enter it in the sidebar.")
-    return ChatNVIDIA(model=model_name, temperature=0.2, api_key=api_key)
+    kwargs = {}
+    if model_name.startswith("nvidia/nemotron"):
+        # Nemotron models reason before answering by default. Grounded RAG answers
+        # don't need it, and skipping it halves latency (6s vs 13s on a summary).
+        kwargs["model_kwargs"] = {"chat_template_kwargs": {"enable_thinking": False}}
+    return ChatNVIDIA(
+        model=model_name,
+        temperature=0.2,
+        api_key=api_key,
+        # Reasoning tokens count toward the cap; LangChain's default of 1024 let
+        # reasoning models spend it all "thinking" and return an empty answer.
+        max_tokens=4096,
+        **kwargs,
+    )
 
 
 def extract_video_id(url: str) -> str:
