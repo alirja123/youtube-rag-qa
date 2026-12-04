@@ -54,7 +54,7 @@ pip install -r requirements.txt
 streamlit run app.py
 ```
 
-Paste your key into the sidebar. You can also copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml` and put the key there. That file is git-ignored.
+Paste your key into the sidebar. If you get a 401 or 403 error, run `python scripts/check_nvidia_key.py`. It asks for the key without displaying it and lists which models accept it. You can also copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml` and put the key there. That file is git-ignored.
 
 ## Deploy (Streamlit Community Cloud)
 
@@ -68,6 +68,7 @@ Paste your key into the sidebar. You can also copy `.streamlit/secrets.toml.exam
 ```
 app.py          Streamlit UI: layout, chat state, streaming, sources, paste fallback
 backend.py      RAG pipeline: transcript fetch/parse, chunking, embeddings, Chroma, LLM calls
+scripts/        check_nvidia_key.py: shows which models your key can call
 tests/          pytest suite for URL parsing, transcript parsing and chunking
 requirements.txt
 .streamlit/     config + secrets template

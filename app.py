@@ -59,7 +59,20 @@ user_key = st.sidebar.text_input(
     type="password",
     help="Get a free key at build.nvidia.com. Leave blank to use the app's demo key, if one is configured.",
 )
-nvidia_api_key = user_key or _secret_key()
+nvidia_api_key = (user_key or _secret_key()).strip()  # pasted keys often carry spaces/newlines
+
+
+def show_llm_error(err: Exception) -> None:
+    """Turn NVIDIA auth errors into something actionable."""
+    msg = str(err)
+    if "[401]" in msg or "[403]" in msg:
+        st.error(
+            f"NVIDIA rejected the request for **{model_name}** ({msg.splitlines()[0]}). "
+            "Your key may be invalid or expired, or it may not have access to this model. "
+            "Try a different model in the sidebar, or create a new key at build.nvidia.com."
+        )
+    else:
+        st.error(f"Error: {msg}")
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -167,7 +180,7 @@ with col2:
             except TranscriptUnavailable as e:
                 handle_transcript_error(e)
             except Exception as e:
-                st.error(f"Error: {str(e)}")
+                show_llm_error(e)
         else:
             st.warning("Please enter a YouTube URL first")
 
@@ -229,4 +242,4 @@ with col2:
                 handle_transcript_error(e)
             except Exception as e:
                 st.session_state.messages.pop()
-                st.error(f"Error: {e}")
+                show_llm_error(e)
