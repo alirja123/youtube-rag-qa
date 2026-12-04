@@ -1,0 +1,166 @@
+import streamlit as st
+import shutil
+from backend import run_rag, extract_video_id, summarize_video, VECTOR_DB_DIR
+
+
+st.set_page_config(page_title="YouTube Q&A", layout="wide")
+
+st.title("🎥 YouTube Video Q&A")
+st.caption("Ask questions from caption-enabled YouTube videos")
+
+# Initialize session state for messages and current URL
+if "messages" not in st.session_state:
+    st.session_state.messages = []
+if "current_url" not in st.session_state:
+    st.session_state.current_url = ""
+
+# -------- Sidebar --------
+st.sidebar.header("Controls")
+def _secret_key() -> str:
+    """Optional server-side key from .streamlit/secrets.toml or Streamlit Cloud secrets."""
+    try:
+        return st.secrets.get("NVIDIA_API_KEY", "")
+    except Exception:  # no secrets file configured
+        return ""
+
+user_key = st.sidebar.text_input(
+    "Nvidia API Key",
+    type="password",
+    help="Get a free key at build.nvidia.com. Leave blank to use the app's demo key, if one is configured.",
+)
+nvidia_api_key = user_key or _secret_key()
+model_name = st.sidebar.selectbox(
+    "Select Nvidia Model",
+    [
+        "meta/llama-3.1-8b-instruct", 
+        "meta/llama-3.1-70b-instruct", 
+        "meta/llama-3.1-405b-instruct",
+        "nvidia/llama-3.1-nemotron-ultra-253b-v1",
+        "deepseek-ai/deepseek-r1",
+        "deepseek-ai/deepseek-v3.1",
+        "minimaxai/minimax-m2",
+        "thudm/chatglm3-6b"
+    ],
+    index=0
+)
+show_sources = st.sidebar.checkbox("Show Sources", True)
+
+if st.sidebar.button("Clear History"):
+    st.session_state.messages = []
+    st.rerun()
+
+if st.sidebar.button("Clear Vector Cache"):
+    if VECTOR_DB_DIR.exists():
+        shutil.rmtree(VECTOR_DB_DIR)
+        VECTOR_DB_DIR.mkdir(exist_ok=True)
+        st.sidebar.success("Cache cleared!")
+    else:
+        st.sidebar.info("Cache is already empty")
+
+# -------- Layout --------
+col1, col2 = st.columns([3, 2])
+
+with col1:
+    youtube_url = st.text_input(
+        "YouTube URL",
+        placeholder="https://www.youtube.com/watch?v=..."
+    )
+
+    if youtube_url != st.session_state.current_url:
+        st.session_state.current_url = youtube_url
+        st.session_state.messages = [] # Reset chat for new video
+
+    if youtube_url:
+        st.video(youtube_url)
+
+summarize_clicked = st.sidebar.button("Summarize Video")
+
+with col2:
+    st.subheader("Chat with Video")
+    
+    # Container for messages to keep them scrollable and ordered
+    chat_container = st.container(height=500)
+    
+    with chat_container:
+        # Display chat messages from history
+        for message in st.session_state.messages:
+            with st.chat_message(message["role"]):
+                st.markdown(message["content"])
+
+    # Handle Summarization Request
+    if summarize_clicked:
+        if not nvidia_api_key:
+            st.error("Please enter your Nvidia API Key in the sidebar.")
+        elif youtube_url:
+            try:
+                with st.spinner("Summarizing video..."):
+                    summary = summarize_video(youtube_url, api_key=nvidia_api_key, model_name=model_name)
+                
+                # Add to UI
+                with chat_container:
+                    with st.chat_message("assistant"):
+                        st.markdown("### Video Summary")
+                        st.markdown(summary)
+                    
+                # Add to history
+                st.session_state.messages.append({"role": "assistant", "content": f"### Video Summary\n{summary}"})
+            except Exception as e:
+                st.error(f"Error: {str(e)}")
+        else:
+            st.warning("Please enter a YouTube URL first")
+
+    # Chat Input
+    if query := st.chat_input("Ask a question about the video"):
+        if not youtube_url:
+            st.warning("Please enter a YouTube URL first")
+        elif not nvidia_api_key:
+            st.error("Please enter your Nvidia API Key in the sidebar.")
+        else:
+            # 1. Display user message
+            with chat_container:
+                with st.chat_message("user"):
+                    st.markdown(query)
+            
+            # 2. Add user message to history
+            st.session_state.messages.append({"role": "user", "content": query})
+
+            # 3. Get response from RAG
+            try:
+                with chat_container:
+                    with st.chat_message("assistant"):
+                        # Use streaming for better responsiveness
+                        with st.spinner("Thinking..."):
+                            stream, sources = run_rag(
+                                youtube_url, 
+                                query, 
+                                api_key=nvidia_api_key, 
+                                chat_history=st.session_state.messages[:-1], 
+                                model_name=model_name,
+                                streaming=True
+                            )
+                        
+                        # Stream the response
+                        response = st.write_stream(stream)
+                        
+                        # Show sources
+                        if show_sources:
+                            with st.expander("Sources"):
+                                for i, doc in enumerate(sources, 1):
+                                    start_time = doc.metadata.get("start_seconds")
+                                    video_id = extract_video_id(youtube_url)
+                                    
+                                    if start_time is not None:
+                                        mm, ss = divmod(int(start_time), 60)
+                                        hh, mm = divmod(mm, 60)
+                                        time_display = f"{hh:02}:{mm:02}:{ss:02}" if hh > 0 else f"{mm:02}:{ss:02}"
+                                        timestamp_link = f"https://www.youtube.com/watch?v={video_id}&t={int(start_time)}s"
+                                        st.markdown(f"{i}. **[{time_display}]({timestamp_link})**: {doc.page_content[:300]}...")
+                                    else:
+                                        st.markdown(f"{i}. {doc.page_content[:300]}...")
+                
+                # 4. Add assistant response to history
+                st.session_state.messages.append({"role": "assistant", "content": response})
+                
+            except ValueError as e:
+                st.warning("⚠️ This video does not provide captions or an error occurred.")
+                st.error(str(e))
